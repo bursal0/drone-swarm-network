@@ -7,3 +7,6 @@ tests/logs/
 
 # recordings
 *.rec
+
+# personal notes, kept out of git
+docs/SAVUNMA_NOTU.md

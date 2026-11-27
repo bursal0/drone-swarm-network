@@ -1,0 +1,10 @@
+# smile.score — our own show: the sun rises, the sea rolls, then a smiling face.
+# Needs --captains 4 --followers 46 (184 drones; the face has fewer pixels: the rest park below).
+stage 64 36
+tempo 120
+image data/images/smile64x36.pgm
+
+section sunrise 0  13 dawn   calm
+section sea    14  29 waves  playful
+section face   30  53 mosaic happy
+section bow    54  59 hold   proud

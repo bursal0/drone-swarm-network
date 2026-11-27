@@ -13,7 +13,10 @@
 CC       ?= cc
 CFLAGS   ?= -std=gnu11 -Wall -Wextra -O2 -g
 CPPFLAGS += -Iinclude -Icommon -Ichan
-LDLIBS   += -pthread -lrt -lm
+LDLIBS   += -pthread -lm
+ifeq ($(shell uname),Linux)
+LDLIBS   += -lrt                # shm_open lives in librt on older glibc; macOS has no librt
+endif
 
 # the viewer gets SDL2 when it is installed (apt install libsdl2-dev): HAVE_SDL2 tells your code
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
