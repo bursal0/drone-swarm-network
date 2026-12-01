@@ -157,6 +157,10 @@ int main(int argc, char **argv)
     sigemptyset(&stop_signals);
     sigaddset(&stop_signals, SIGINT);
     sigaddset(&stop_signals, SIGTERM);
+    /* A program started in the background by a script inherits SIGINT as "ignored", and an
+     * ignored signal is thrown away: sigwait() would never see it. So make them normal first. */
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
     pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
 
     /* 3) Open the address, the bus and the recording at once (PROTOCOL.md Section 5.1). */
@@ -212,6 +216,7 @@ int main(int argc, char **argv)
     pthread_mutex_lock(&show.lock);
     int beats = show.beats_flown, collisions = show.collisions, speed = show.speed_violations;
     int late = show.late, dead = show.dead, takeovers = show.takeovers;
+    int lost = show.lost, joined = show.joined, rehomed = show.rehomed, landed = show.landed;
     int still_running = show.threads;
     pthread_mutex_unlock(&show.lock);
     if (still_running == 0) {
@@ -220,7 +225,7 @@ int main(int argc, char **argv)
     printf("RESULT beats=%d drones=%d collisions=%d speed_violations=%d late=%d dead=%d "
            "takeovers=%d lost=%d joined=%d rehomed=%d landed=%d\n",
            beats, show.n_zones * show.n_followers, collisions, speed, late, dead, takeovers,
-           0, 0, 0, 0);
+           lost, joined, rehomed, landed);
     fflush(stdout);
     return collisions == 0 && speed == 0 ? 0 : 1;     /* PROTOCOL.md 7 */
 }

@@ -173,6 +173,11 @@ static Captain *captain_gone(Captain *cap, char *text, int *len)
         if (s->alive && s->zone < 0) {
             *len = assign_zone(s, z, text, ZONE_TEXT_MAX);
             show.takeovers++;
+            show.takeover_at[z] = now_ms();        /* Phase 3: the orphans should come back */
+            for (int f = 0; f < show.n_followers; f++) {
+                int i = z * show.n_followers + f;
+                show.awaiting[i] = show.slot_taken[i];
+            }
             fprintf(stderr, "center: standby captain #%d takes zone %d\n", s->id, z);
             pthread_cond_broadcast(&show.changed);
             return s;
@@ -201,6 +206,8 @@ void captain_session(chan_t *c, const char *hello)
         return;
     }
     cap->chan = c;
+    cap->radio_port = udp_port;
+    chan_addr(c, CHAN_REMOTE, cap->host, sizeof(cap->host));   /* where its radio is: Phase 3 */
     pthread_mutex_init(&cap->send_lock, NULL);
 
     /* Join the list, and take a zone if one is free. */
@@ -278,6 +285,21 @@ void captain_session(chan_t *c, const char *hello)
             }
             pthread_mutex_lock(&show.lock);
             beat_ack(cap, b);
+            pthread_mutex_unlock(&show.lock);
+        } else if (strncmp(line, "LOST ", 5) == 0) {   /* Phase 3: a performer stopped answering */
+            if (sscanf(line, "LOST %d %c", &f, &extra) != 1 || f < 0 || f >= show.n_followers) {
+                fprintf(stderr, "center: captain #%d: bad line \"%s\": dropped\n", cap->id, line);
+                continue;
+            }
+            pthread_mutex_lock(&show.lock);
+            if (cap->zone >= 0) {
+                int i = cap->zone * show.n_followers + f;
+                show.lost++;
+                show.slot_taken[i] = 0;            /* free: a spare may take it */
+                show.drones[i].state = DRONE_LOST; /* hovering until a new performer flies it */
+                fprintf(stderr, "center: zone %d slot %d is lost\n", cap->zone, f);
+                pthread_cond_broadcast(&show.changed);
+            }
             pthread_mutex_unlock(&show.lock);
         } else if (strncmp(line, "PLAN_REQ ", 9) == 0) {
             int req;

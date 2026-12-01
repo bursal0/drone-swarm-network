@@ -16,5 +16,8 @@ int viewer_next(Viewer *v, Frame *f, int timeout_ms);
 
 int viewer_has_gui(void);       /* gui.c: 1 when built with SDL2 */
 int viewer_gui(Viewer *v);      /* gui.c: the window; returns the exit status */
+/* web.c: a web page at http_addr that shows the frames of source and, if center is not NULL,
+ * steers that center (operator commands). Runs until Ctrl-C. */
+int viewer_web(Viewer *v, const char *source, const char *center, const char *http_addr);
 
 #endif

@@ -1,7 +1,8 @@
 /* beat.c — the beat clock: the heart of the show (PROTOCOL.md Section 5).
  *
  * run_show() runs in main's thread:
- *   1. wait until every zone has a captain, or --wait seconds passed with at least one;
+ *   1. wait until every zone has a captain and (Phase 3) every slot of a radio captain has a
+ *      performer, or --wait seconds passed with at least one captain;
  *   2. for each beat b: send BEAT b to every captain, wait for their ACK b (at most one beat
  *      period), take the POS lines of those that answered, audit, build the Frame, publish it;
  *   3. end with a frame marked finished.
@@ -167,11 +168,15 @@ static int wait_for_start(void)
             pthread_mutex_unlock(&show.lock);
             return -1;
         }
-        int flown = 0;
+        int flown = 0, empty_slots = 0;
         for (int z = 0; z < show.n_zones; z++) {
-            flown += show.zones[z].captain != NULL;
+            Captain *c = show.zones[z].captain;
+            flown += c != NULL;
+            for (int f = 0; c != NULL && c->radio_port > 0 && f < show.n_followers; f++) {
+                empty_slots += !show.slot_taken[z * show.n_followers + f];   /* Phase 3 */
+            }
         }
-        if (flown == show.n_zones ||
+        if ((flown == show.n_zones && empty_slots == 0) ||
             (flown > 0 && now_ms() - since >= (long long)show.opt.wait_sec * 1000)) {
             break;
         }

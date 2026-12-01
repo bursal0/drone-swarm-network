@@ -66,3 +66,9 @@ clean:
 	$(RM) -r bin tests/logs
 
 .PHONY: all test test2 test3 check2 check3 clean
+
+# The web viewer's page as a C string (viewer/web.c). viewer/web_page.h is committed, so a normal
+# build never needs this. After editing viewer/web.html, run:  make webpage   (needs python3)
+.PHONY: webpage
+webpage:
+	python3 tools/make_webpage.py

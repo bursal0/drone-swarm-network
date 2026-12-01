@@ -37,6 +37,8 @@ typedef struct Captain {
     int              id;         /* 1, 2, 3...: in order of arrival, for the logs            */
     chan_t          *chan;       /* its connection; NULL once closed (under send_lock)       */
     pthread_mutex_t  send_lock;  /* held around every chan_send to it: several threads send  */
+    int              radio_port; /* Phase 3: its UDP radio port from HELLO (0: Phase 2 captain) */
+    char             host[64];   /* Phase 3: the address its connection comes from (its radio) */
     /* LIVE (show.lock): */
     int              zone;       /* the zone it flies, or -1 while it is a standby           */
     int              alive;      /* 0 once the center declared it dead or it left            */
@@ -83,6 +85,10 @@ typedef struct {
     int             paused;               /* 1 while an operator paused the show             */
     Captain        *expected[MAX_CAPTAINS]; /* who was sent BEAT <beat>, per zone (or NULL)  */
     int             acked[MAX_CAPTAINS];  /* 1 once that captain said ACK <beat>             */
+    uint8_t         slot_taken[MAX_DRONES]; /* Phase 3: 1 while a performer holds the slot   */
+    uint8_t         awaiting[MAX_DRONES]; /* Phase 3: taken, but its captain died: its orphan
+                                             should come back (ORPHANED) ...                 */
+    long long       takeover_at[MAX_CAPTAINS]; /* ... soon after this takeover (now_ms())    */
     DroneView       pending[MAX_DRONES];  /* the POS lines of this beat ...                  */
     uint8_t         got[MAX_DRONES];      /* ... and which drones have one                   */
 
@@ -92,6 +98,10 @@ typedef struct {
     int             late;
     int             dead;
     int             takeovers;
+    int             lost;                 /* Phase 3: LOST messages                          */
+    int             joined;               /* Phase 3: JOIN answered with REHOME              */
+    int             rehomed;              /* Phase 3: ORPHANED answered with REHOME          */
+    int             landed;               /* Phase 3: JOIN or ORPHANED answered with LAND    */
 } Show;
 
 extern Show show;             /* the one instance, in main.c */
@@ -116,6 +126,7 @@ void planner_stop(void);
 void watch_publish(const Frame *f);     /* never waits: newest frame into the viewers' mailbox */
 void watch_session(chan_t *c);
 void operator_session(chan_t *c);
+void performer_session(chan_t *c, const char *first);  /* performers.c: JOIN or ORPHANED */
 int  layout_stage(void);                     /* SETUP: zones and the drones' first cells    */
 void captain_session(chan_t *c, const char *hello);   /* runs one captain's connection     */
 void captains_shutdown(void);                /* SHUTDOWN to every captain still connected   */

@@ -25,6 +25,8 @@ static void *client_thread(void *arg)
         watch_session(c);                      /* returns after the finished frame; closes c */
     } else if (n >= 0 && strcmp(line, "OPERATE") == 0) {
         operator_session(c);                   /* returns when swarmctl hangs up; closes c */
+    } else if (n >= 0 && (strcmp(line, "JOIN") == 0 || strncmp(line, "ORPHANED ", 9) == 0)) {
+        performer_session(c, line);            /* answers REHOME or LAND (maybe later); closes c */
     } else {
         if (n >= 0) {
             fprintf(stderr, "center: unknown first line \"%s\": closing\n", line);

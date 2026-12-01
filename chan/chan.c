@@ -1,9 +1,11 @@
 #include "chan.h"
 #include "shm_bus.h"
 #include "file_chan.h"
+#include "net.h"
 #include "swarm.h"
 
 #include <errno.h>
+#include <netdb.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -13,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -25,6 +28,13 @@ struct chan {
     char *owned_path;
     char *second_owned_path;
     int listening;
+    int socket;               /* tcp: one socket is both read_fd and write_fd */
+    int tcp_listener;         /* a tcp: server: read_fd is the listening socket */
+    int udp;                  /* udp: 1 = client (one address), 2 = server (the reply rule) */
+    int drop_pct;             /* udp: SWARM_DROP, the share of sends silently dropped */
+    unsigned drop_seed;       /* udp: our own random numbers for SWARM_DROP */
+    struct sockaddr_storage peer;  /* udp server: who sent the last datagram ... */
+    socklen_t peer_len;            /* ... (0: nobody yet) */
     unsigned char input[4096];
     size_t input_pos;
     size_t input_end;
@@ -93,6 +103,7 @@ static char *fifo_peer_path(const char *path, const char *id,
     return peer_path;
 }
 
+#define CONNECT_MS     3000     /* chan_open gives up after this */
 #define SEND_WAIT_MS    250     /* a peer that reads nothing: give up after this */
 #define SEND_FINISH_MS 1000     /* a message half sent: this long to send the rest */
 
@@ -151,6 +162,89 @@ static ssize_t fifo_write(int fd, const void *buf, size_t len)
     return result;
 }
 
+/* ------------------------------------------------------------------------------------ udp: */
+
+#define DATAGRAM_MAX 512      /* PROTOCOL.md 1.2: a message is one datagram of at most 512 bytes */
+
+/* A udp: channel around a socket: client (1) or server (2). */
+static chan_t *udp_chan(int fd, int kind)
+{
+    chan_t *c = chan_alloc();
+    if (c == NULL) {
+        close(fd);
+        errno = ENOMEM;
+        return NULL;
+    }
+    c->read_fd = c->write_fd = fd;
+    c->socket = 1;
+    c->udp = kind;
+    const char *drop = getenv("SWARM_DROP");          /* the tests make the network lossy */
+    c->drop_pct = drop != NULL ? atoi(drop) : 0;
+    c->drop_seed = (unsigned)getpid() ^ (unsigned)monotonic_ms() ^ (unsigned)(uintptr_t)c;
+    return c;
+}
+
+/* One message = one datagram: no newline, nothing to glue. Over 512 bytes it is CHAN_TOOBIG.
+ * A server answers whoever sent the last datagram (the reply rule). */
+static int udp_send(chan_t *c, const void *msg, size_t len)
+{
+    if (len > DATAGRAM_MAX) {
+        return CHAN_TOOBIG;
+    }
+    if (c->drop_pct > 0 && (int)(rand_r(&c->drop_seed) % 100) < c->drop_pct) {
+        return 0;                                  /* "lost on the way": the sender never knows */
+    }
+    ssize_t n;
+    if (c->udp == 2) {
+        if (c->peer_len == 0) {
+            return CHAN_CLOSED;                    /* nobody wrote to us yet: no one to answer */
+        }
+        n = sendto(c->write_fd, msg, len, 0, (struct sockaddr *)&c->peer, c->peer_len);
+    } else {
+        n = send(c->write_fd, msg, len, 0);
+    }
+    if (n < 0 && errno == ECONNREFUSED) {
+        return CHAN_CLOSED;                        /* the last one told us nobody listens */
+    }
+    return 0;          /* full socket buffer, or anything else: as good as lost, like on a network */
+}
+
+static ssize_t udp_recv(chan_t *c, void *buf, size_t cap, int timeout_ms)
+{
+    int64_t deadline = timeout_ms < 0 ? -1 : monotonic_ms() + timeout_ms;
+    for (;;) {
+        unsigned char data[DATAGRAM_MAX * 4];      /* room for a too-big datagram, to drop it */
+        struct sockaddr_storage from;
+        socklen_t from_len = sizeof(from);
+        ssize_t n = recvfrom(c->read_fd, data, sizeof(data), 0, (struct sockaddr *)&from, &from_len);
+        if (n >= 0) {
+            if (c->udp == 2) {
+                c->peer = from;                    /* the reply rule: answer this one */
+                c->peer_len = from_len;
+            }
+            if ((size_t)n > cap) {
+                return CHAN_TOOBIG;                /* dropped whole: a datagram is never split */
+            }
+            memcpy(buf, data, (size_t)n);
+            if ((size_t)n < cap) {
+                ((char *)buf)[n] = '\0';
+            }
+            return n;
+        }
+        if (errno == ECONNREFUSED) {
+            return CHAN_CLOSED;                    /* client: nobody listens at that address */
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            return CHAN_CLOSED;
+        }
+        struct pollfd pfd = { .fd = c->read_fd, .events = POLLIN };
+        int ready = poll(&pfd, 1, remaining_ms(deadline));
+        if (ready == 0) {
+            return CHAN_TIMEOUT;
+        }
+    }
+}
+
 chan_t *chan_open(const char *addr, int mode)
 {
     if (addr != NULL && strncmp(addr, "shm:", 4) == 0) {
@@ -183,6 +277,32 @@ chan_t *chan_open(const char *addr, int mode)
         return c;
     }
 
+    if (addr != NULL && strncmp(addr, "udp:", 4) == 0) {
+        int fd = udp_connect_fd(addr + 4);
+        return fd < 0 ? NULL : udp_chan(fd, 1);
+    }
+    if (addr != NULL && strncmp(addr, "tcp:", 4) == 0) {
+        if (mode != CHAN_BOTH) {
+            errno = EINVAL;
+            return NULL;
+        }
+        /* A TCP connection is a byte stream, like a FIFO pair: the same line code reads and
+         * writes it. One socket goes both ways, so it is our read end and our write end. */
+        int fd = tcp_connect_fd(addr + 4, CONNECT_MS);
+        if (fd < 0) {
+            return NULL;
+        }
+        chan_t *c = chan_alloc();
+        if (c == NULL) {
+            close(fd);
+            errno = ENOMEM;
+            return NULL;
+        }
+        c->read_fd = c->write_fd = fd;
+        c->socket = 1;
+        return c;
+    }
+
     const char *path = fifo_path(addr);
     if (path == NULL) {
         return NULL;
@@ -192,7 +312,7 @@ chan_t *chan_open(const char *addr, int mode)
         return NULL;
     }
 
-    int64_t deadline = monotonic_ms() + 3000;
+    int64_t deadline = monotonic_ms() + CONNECT_MS;
     int control_fd;
     while ((control_fd = fifo_open_fd(path, O_WRONLY)) == -1) {
         if ((errno != ENXIO && errno != EINTR) ||
@@ -271,6 +391,27 @@ fail:
 
 chan_t *chan_listen(const char *addr)
 {
+    if (addr != NULL && strncmp(addr, "udp:", 4) == 0) {
+        int fd = udp_listen_fd(addr + 4);          /* no accept: one socket hears everybody */
+        return fd < 0 ? NULL : udp_chan(fd, 2);
+    }
+    if (addr != NULL && strncmp(addr, "tcp:", 4) == 0) {
+        int fd = tcp_listen_fd(addr + 4);
+        if (fd < 0) {
+            return NULL;
+        }
+        chan_t *c = chan_alloc();
+        if (c == NULL) {
+            close(fd);
+            errno = ENOMEM;
+            return NULL;
+        }
+        c->read_fd = fd;
+        c->listening = 1;
+        c->tcp_listener = 1;
+        return c;
+    }
+
     const char *path = fifo_path(addr);
     if (path == NULL) {
         return NULL;
@@ -343,6 +484,21 @@ chan_t *chan_accept(chan_t *server, int timeout_ms)
         errno = EINVAL;
         return NULL;
     }
+    if (server->tcp_listener) {
+        int fd = tcp_accept_fd(server->read_fd, timeout_ms);
+        if (fd < 0) {
+            return NULL;
+        }
+        chan_t *c = chan_alloc();
+        if (c == NULL) {
+            close(fd);
+            errno = ENOMEM;
+            return NULL;
+        }
+        c->read_fd = c->write_fd = fd;
+        c->socket = 1;
+        return c;
+    }
     int64_t deadline = timeout_ms < 0 ? -1 : monotonic_ms() + timeout_ms;
     for (;;) {
         char request[MAX_LINE];
@@ -393,6 +549,9 @@ ssize_t chan_recv(chan_t *c, void *buf, size_t cap, int timeout_ms)
     }
     if (c != NULL && c->file != NULL) {
         return file_chan_recv(c->file, buf, cap);   /* a file never makes us wait */
+    }
+    if (c != NULL && c->udp) {
+        return udp_recv(c, buf, cap, timeout_ms);
     }
     if (c == NULL || c->read_fd < 0) {
         return CHAN_CLOSED;
@@ -462,6 +621,9 @@ int chan_send(chan_t *c, const void *msg, size_t len)
     if (c != NULL && c->file != NULL) {
         return file_chan_send(c->file, msg, len);
     }
+    if (c != NULL && c->udp) {
+        return udp_send(c, msg, len);
+    }
     if (c == NULL || c->write_fd < 0) {
         return CHAN_CLOSED;
     }
@@ -528,6 +690,26 @@ int chan_addr(chan_t *c, int side, char *host, size_t n)
     if (host != NULL && n > 0) {
         host[0] = '\0';
     }
+    if (c->udp == 2 && side == CHAN_REMOTE) {      /* the sender of the last datagram */
+        char h[64], p[16];
+        if (c->peer_len == 0 ||
+            getnameinfo((struct sockaddr *)&c->peer, c->peer_len, h, sizeof(h), p, sizeof(p),
+                        NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+            errno = ENOTCONN;
+            return -1;
+        }
+        if (host != NULL && n > 0) {
+            snprintf(host, n, "%s", h);
+        }
+        return atoi(p);
+    }
+    if (c->socket || c->tcp_listener) {
+        if (side == CHAN_REMOTE && c->tcp_listener) {
+            errno = ENOTCONN;                      /* a listener has no other side */
+            return -1;
+        }
+        return net_addr(c->read_fd, side == CHAN_REMOTE, host, n);
+    }
     return 0;
 }
 
@@ -543,6 +725,9 @@ void chan_close(chan_t *c)
         file_chan_close(c->file);
     }
 
+    if (c->socket) {
+        c->write_fd = -1;                          /* the same socket: close it once */
+    }
     if (c->read_fd >= 0) {
         close(c->read_fd);
     }

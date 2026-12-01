@@ -1,6 +1,6 @@
 /* viewer — shows the live stage (PROTOCOL.md 3.6, 6, 7).
  *
- *   viewer --from ADDR [--text | --gui | --check]
+ *   viewer --from ADDR [--text | --gui | --check | --web tcp:HOST:PORT [--center ADDR]]
  *
  * ADDR is shm:NAME or file:PATH (binary Frames, each checked with its FNV-1a checksum) or the
  * center's fifo: address (it says WATCH and reads text frames). The viewer only ever reads: it
@@ -10,6 +10,9 @@
  *   --check  read as fast as possible; print CHECK frames=<n> torn=<t> last_beat=<b> finished=<0|1>
  *   --text   draw every frame in the terminal
  *   --gui    a window (SDL2; gui.c), the default when SDL2 is available
+ *   --web    a web page at http://HOST:PORT/ (web.c), e.g. --web tcp:127.0.0.1:8080. From the page
+ *            the show can also be steered (pause, tempo, kill, stop): the center is --from when that
+ *            is the center's fifo:/tcp: address, or --center ADDR.
  */
 #include <signal.h>
 #include <stdio.h>
@@ -120,19 +123,22 @@ int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);             /* a closed peer: EPIPE, not death */
     const char *addr = NULL;
-    enum { GUI, TEXT, CHECK } mode = viewer_has_gui() ? GUI : TEXT;
+    enum { GUI, TEXT, CHECK, WEB } mode = viewer_has_gui() ? GUI : TEXT;
+    const char *web = NULL, *center = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--from") == 0 && i + 1 < argc) addr = argv[++i];
         else if (strcmp(argv[i], "--text") == 0) mode = TEXT;
         else if (strcmp(argv[i], "--gui") == 0) mode = GUI;
         else if (strcmp(argv[i], "--check") == 0) mode = CHECK;
+        else if (strcmp(argv[i], "--web") == 0 && i + 1 < argc) { mode = WEB; web = argv[++i]; }
+        else if (strcmp(argv[i], "--center") == 0 && i + 1 < argc) center = argv[++i];
         else {
-            fprintf(stderr, "usage: viewer --from ADDR [--text | --gui | --check]\n");
+            fprintf(stderr, "usage: viewer --from ADDR [--text | --gui | --check | --web tcp:HOST:PORT [--center ADDR]]\n");
             return 2;
         }
     }
     if (addr == NULL) {
-        fprintf(stderr, "usage: viewer --from ADDR [--text | --gui | --check]\n");
+        fprintf(stderr, "usage: viewer --from ADDR [--text | --gui | --check | --web tcp:HOST:PORT [--center ADDR]]\n");
         return 2;
     }
     /* Started before the center? Its bus or address may not be there yet: keep trying for a
@@ -148,6 +154,12 @@ int main(int argc, char **argv)
             fprintf(stderr, "viewer: waiting for %s ...\n", addr);
         }
         usleep(100 * 1000);
+    }
+    if (mode == WEB) {
+        if (center == NULL && v.text) {
+            center = addr;                    /* watching the center itself: steer it too */
+        }
+        return viewer_web(&v, addr, center, web);
     }
     if (mode == GUI) {
         int code = viewer_gui(&v);
